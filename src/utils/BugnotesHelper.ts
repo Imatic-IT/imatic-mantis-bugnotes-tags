@@ -8,7 +8,6 @@ export class BugnotesHelper {
     }
     private async init() {
         this.settings = await getSettings();
-        await this.getHighlightedBugnotes()
     }
     async getHighlightedBugnotes(): Promise<string[]> {
         try {

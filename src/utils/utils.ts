@@ -15,6 +15,7 @@ export const DEFAULT_SETTINGS: NoteSettings = {
     get_fold_mode: "",
     collapse_all: "",
     uncollapse_all: "",
+    get_state: "",
   },
   bugId: "",
   lang: {
@@ -43,6 +44,7 @@ export interface NoteSettings {
     get_fold_mode: string;
     collapse_all: string;
     uncollapse_all: string;
+    get_state: string;
   };
   bugId: string;
   lang: {

@@ -5,10 +5,10 @@
  * Every action goes straight through BugnoteHighlightsManager, the same class
  * the HTTP endpoint (pages/manageBugnoteHighlights.php) uses, so the whole
  * production path runs (access checks, CSRF check, DB reads/writes) without
- * an actual HTTP request. form_security_validate() itself always returns
- * true under the CLI SAPI phpunit runs under, so the CSRF token in the
- * request data is not exercised here - it is exercised on every real request
- * a browser makes, just not by this suite.
+ * an actual HTTP request. The manager's CSRF check (the same logic as
+ * form_security_validate()) always passes under the CLI SAPI phpunit runs
+ * under, so the CSRF token in the request data is not exercised here - it is
+ * exercised on every real request a browser makes, just not by this suite.
  *
  * Everything created is torn down again: its own project, its own issues,
  * and any row this plugin wrote for them in its own tables.
@@ -37,6 +37,9 @@ abstract class ImaticBugnotesTagsIntegrationCase extends TestCase
 
     /** @var int[] issues created by the running test */
     private $createdBugs = [];
+
+    /** @var int|false HTTP status code the last callAction()/callRaw() left set */
+    protected $lastStatus;
 
     public static function setUpBeforeClass(): void
     {
@@ -238,9 +241,25 @@ abstract class ImaticBugnotesTagsIntegrationCase extends TestCase
      */
     protected function callAction($p_action, array $p_data = [])
     {
-        $t_data = array_merge(['action' => $p_action, 'csrfToken' => ''], $p_data);
+        return $this->callRaw(array_merge(['action' => $p_action, 'csrfToken' => ''], $p_data));
+    }
 
-        $t_manager = new BugnoteHighlightsManager($t_data);
+    /**
+     * Run the manager on an arbitrary decoded request body (what
+     * json_decode() made of php://input - possibly null or a scalar), and
+     * remember the HTTP status it set in $this->lastStatus.
+     *
+     * http_response_code() works under the CLI SAPI: once set, reading it
+     * back returns the value. It is reset to 200 first so every call starts
+     * from what a fresh request would have.
+     */
+    protected function callRaw($p_data)
+    {
+        http_response_code(200);
+
+        $t_manager = new BugnoteHighlightsManager($p_data);
+        $this->lastStatus = http_response_code();
+
         return $t_manager->getResponseData();
     }
 }

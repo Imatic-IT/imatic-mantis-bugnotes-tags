@@ -2,7 +2,7 @@
 import {DEFAULT_SETTINGS, getSettings, NoteSettings} from '../utils/utils';
 import {Tooltip} from "../service/Tooltip";
 
-interface Reaction {
+export interface Reaction {
     id: string;
     bug_id: string;
     bugnote_id: string;
@@ -255,6 +255,15 @@ export class ReactionIconManager {
         });
     }
 
+
+    /**
+     * Seed the reactions cache from data loaded elsewhere (the combined
+     * get_state request on page load), so getGroupedReactions() does not
+     * issue its own get_reactions request.
+     */
+    setReactions(reactions: Reaction[]): void {
+        this.reactionsCache = this.groupAndCountReactionsByBugnoteId(reactions);
+    }
 
     async getGroupedReactions(): Promise<Record<string, Record<string, {
         count: number;

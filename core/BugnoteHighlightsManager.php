@@ -17,12 +17,17 @@ class BugnoteHighlightsManager
     private array $actions;
     private array $actionHandlers;
 
-    public function __construct(array $data)
+    /**
+     * @param mixed $data decoded JSON request body; anything that is not an
+     *                    array (e.g. json_decode() of an empty or invalid
+     *                    body returns null) is treated as an empty request.
+     */
+    public function __construct($data)
     {
-        $this->data    = $data;
+        $this->data    = is_array($data) ? $data : [];
         $this->plugin  = plugin_get('ImaticBugnotesTags');
         $this->actions = $this->plugin->getActions();
-        $this->bugnote = $this->getBugnote();
+        $this->bugnote = [];
 
         $this->actionHandlers = [
             $this->plugin::HIGHLIGHT      => 'highlight',
@@ -38,27 +43,49 @@ class BugnoteHighlightsManager
             $this->plugin::GET_FOLD_MODE  => 'getFoldMode',
             $this->plugin::COLLAPSE_ALL   => 'collapseAll',
             $this->plugin::UNCOLLAPSE_ALL => 'uncollapseAll',
+            $this->plugin::GET_STATE      => 'getState',
         ];
 
         $this->handleAction();
     }
 
+    /**
+     * Read actions run automatically on page load. A stale CSRF token (e.g. a
+     * page left open for a long time) or a bug that no longer exists / is not
+     * visible to the user is a normal situation there, so they answer 200
+     * with an empty result of their usual shape - never a 4xx, which a
+     * fail2ban jail on production counts against the client IP. Nothing about
+     * the bug leaks: the result is the same as for a bug without any data.
+     *
+     * Write actions keep answering 403 for the same situations.
+     */
     private function handleAction(): void
     {
-        $action = $this->data['action'];
+        $action = $this->data['action'] ?? null;
 
-        if (!array_key_exists($action, $this->actions)) {
+        if (!is_string($action) || !array_key_exists($action, $this->actions)) {
             $this->responseData = ['status' => 'error', 'message' => 'Invalid action'];
             return;
         }
 
+        $isRead = in_array($action, $this->plugin->getReadActions(), true);
+
         if (!$this->isCsrfTokenValid()) {
+            if ($isRead) {
+                $this->responseData = $this->emptyReadResult($action);
+                return;
+            }
             http_response_code(403);
             $this->responseData = ['status' => 'error', 'message' => 'Invalid or missing CSRF token'];
             return;
         }
 
-        if (!$this->currentUserCanAccessBug()) {
+        if ($isRead) {
+            if (!$this->currentUserCanAccessBug()) {
+                $this->responseData = $this->emptyReadResult($action);
+                return;
+            }
+        } elseif (!$this->currentUserCanWrite($action)) {
             http_response_code(403);
             $this->responseData = ['status' => 'error', 'message' => 'Access denied'];
             return;
@@ -68,12 +95,60 @@ class BugnoteHighlightsManager
         $this->$handlerMethod();
     }
 
-    private function isCsrfTokenValid(): bool
+    /**
+     * The result a read action returns when it may not read anything: the
+     * same shape as its normal result, without data.
+     */
+    private function emptyReadResult(string $action)
     {
-        $_POST[ImaticBugnotesTagsPlugin::CSRF_FORM_NAME . '_token'] = $this->data['csrfToken'] ?? '';
-        return form_security_validate(ImaticBugnotesTagsPlugin::CSRF_FORM_NAME);
+        switch ($action) {
+            case $this->plugin::GET_FOLD_MODE:
+                return ['enabled' => false];
+            case $this->plugin::GET_STATE:
+                return [
+                    'highlights' => [],
+                    'collapsed'  => [],
+                    'fold_mode'  => ['enabled' => false],
+                    'reactions'  => [],
+                ];
+            default:
+                // get_highlights, get_collapsed, get_reactions: a plain list
+                return [];
+        }
     }
 
+    /**
+     * Same check as form_security_validate(), but without its
+     * trigger_error(ERROR_FORM_TOKEN_INVALID), which halts the request with
+     * an HTML error page and HTTP 403 - the caller decides what an invalid
+     * token means for its action instead.
+     */
+    private function isCsrfTokenValid(): bool
+    {
+        if (PHP_CLI == php_mode() || OFF == config_get_global('form_security_validation')) {
+            return true;
+        }
+
+        $t_input = $this->data['csrfToken'] ?? '';
+        if (!is_string($t_input) || $t_input === '') {
+            return false;
+        }
+
+        $t_form_name = ImaticBugnotesTagsPlugin::CSRF_FORM_NAME;
+        $t_tokens    = session_get('form_security_tokens', []);
+        if (!isset($t_tokens[$t_form_name]) || !is_array($t_tokens[$t_form_name])) {
+            return false;
+        }
+
+        // The first 8 characters of a token are the date it was issued on.
+        $t_date = substr($t_input, 0, 8);
+        return isset($t_tokens[$t_form_name][$t_date][$t_input]);
+    }
+
+    /**
+     * Read access: without a bugId only the user's own, bug-independent data
+     * can be read (get_highlights), so that is allowed.
+     */
     private function currentUserCanAccessBug(): bool
     {
         if (!isset($this->data['bugId'])) {
@@ -81,23 +156,54 @@ class BugnoteHighlightsManager
         }
 
         $bugId = (int)$this->data['bugId'];
-        return bug_exists($bugId) && access_has_bug_level(VIEWER, $bugId, $this->getUserId());
+        return $bugId > 0 && bug_exists($bugId) && access_has_bug_level(VIEWER, $bugId, $this->getUserId());
     }
 
-    private function getBug()
+    /**
+     * Write access: the bug must be given and visible to the user, and the
+     * bugnote an action works on must exist and belong to that bug. Loads
+     * $this->bugnote for the handlers.
+     */
+    private function currentUserCanWrite(string $action): bool
     {
-        if (isset($this->data['bugId'])) {
-            return (array)bug_get($this->data['bugId']);
+        if (!isset($this->data['bugId']) || !$this->currentUserCanAccessBug()) {
+            return false;
         }
+
+        $t_needs_bugnote = in_array($action, [
+            $this->plugin::HIGHLIGHT,
+            $this->plugin::UNHIGHLIGHT,
+            $this->plugin::REACTION,
+            $this->plugin::UNSAVE_REACTION,
+            $this->plugin::COLLAPSE,
+            $this->plugin::UNCOLLAPSE,
+        ], true);
+
+        if (!$t_needs_bugnote) {
+            return true;
+        }
+
+        $this->bugnote = $this->getBugnote();
+        return !empty($this->bugnote)
+            && (int)$this->bugnote['bug_id'] === (int)$this->data['bugId'];
     }
 
+    /**
+     * @return array the bugnote addressed by bugnoteId ("c123" or "123"),
+     *               or an empty array if it is missing or does not exist
+     */
     private function getBugnote(): array
     {
-        if (isset($this->data['bugnoteId'])) {
-            $bugnoteId = ltrim($this->data['bugnoteId'], 'c');
-            return (array)bugnote_get($bugnoteId);
+        if (!isset($this->data['bugnoteId']) || !is_scalar($this->data['bugnoteId'])) {
+            return [];
         }
-        return [];
+
+        $bugnoteId = (int)ltrim((string)$this->data['bugnoteId'], 'c');
+        if ($bugnoteId <= 0 || !bugnote_exists($bugnoteId)) {
+            return [];
+        }
+
+        return (array)bugnote_get($bugnoteId);
     }
 
     private function getUserId(): int
@@ -141,6 +247,15 @@ class BugnoteHighlightsManager
 
     private function getHighlights(): void
     {
+        $this->responseData = $this->fetchHighlights();
+    }
+
+    /**
+     * @return string[] ids ("c123") of every bugnote the user highlighted,
+     *                  on any bug - the list is per user, not per bug
+     */
+    private function fetchHighlights(): array
+    {
         $userId = $this->getUserId();
 
         $query       = 'SELECT bugnote_id FROM ' . db_get_table('imatic_bugnote_highlights')
@@ -151,7 +266,7 @@ class BugnoteHighlightsManager
         while ($row = db_fetch_array($queryResult)) {
             $highlights[] = 'c' . $row['bugnote_id'];
         }
-        $this->responseData = $highlights;
+        return $highlights;
     }
 
     private function highlightExists(int $bugnoteId, int $userId): bool
@@ -237,7 +352,15 @@ class BugnoteHighlightsManager
 
     public function getAllReactionsByBugId(): void
     {
-        $bugId = $this->data['bugId'];
+        $this->responseData = $this->fetchReactions();
+    }
+
+    /**
+     * @return array[] every reaction row on the bug, of every user
+     */
+    private function fetchReactions(): array
+    {
+        $bugId = $this->data['bugId'] ?? null;
 
         $query       = 'SELECT * FROM ' . db_get_table('imatic_bugnote_reactions')
                      . ' WHERE bug_id = ' . db_param();
@@ -247,7 +370,7 @@ class BugnoteHighlightsManager
         while ($row = db_fetch_array($queryResult)) {
             $reactions[] = $row;
         }
-        $this->responseData = $reactions;
+        return $reactions;
     }
 
     // --- Collapse ---
@@ -295,8 +418,16 @@ class BugnoteHighlightsManager
 
     private function getCollapsed(): void
     {
+        $this->responseData = $this->fetchCollapsed();
+    }
+
+    /**
+     * @return string[] ids ("c123") of the bug's notes the user collapsed
+     */
+    private function fetchCollapsed(): array
+    {
         $userId = $this->getUserId();
-        $bugId  = $this->data['bugId'];
+        $bugId  = $this->data['bugId'] ?? null;
 
         $query       = 'SELECT bugnote_id FROM ' . db_get_table('imatic_bugnote_collapse')
                      . ' WHERE bug_id = '  . db_param()
@@ -307,7 +438,7 @@ class BugnoteHighlightsManager
         while ($row = db_fetch_array($queryResult)) {
             $collapsed[] = 'c' . $row['bugnote_id'];
         }
-        $this->responseData = $collapsed;
+        return $collapsed;
     }
 
     /**
@@ -394,15 +525,40 @@ class BugnoteHighlightsManager
 
     private function getFoldMode(): void
     {
+        $this->responseData = $this->fetchFoldMode();
+    }
+
+    /**
+     * @return array{enabled: bool}
+     */
+    private function fetchFoldMode(): array
+    {
         $userId = $this->getUserId();
-        $bugId  = $this->data['bugId'];
+        $bugId  = $this->data['bugId'] ?? null;
 
         $query       = 'SELECT id FROM ' . db_get_table('imatic_bugnote_fold_mode')
                      . ' WHERE bug_id = '  . db_param()
                      . ' AND user_id = '   . db_param();
         $queryResult = db_query($query, [$bugId, $userId]);
 
-        $this->responseData = ['enabled' => db_num_rows($queryResult) > 0];
+        return ['enabled' => db_num_rows($queryResult) > 0];
+    }
+
+    // --- Combined state ---
+
+    /**
+     * Everything the page needs on load in one request instead of four.
+     * Each part has exactly the shape of the corresponding individual action
+     * (get_highlights, get_collapsed, get_fold_mode, get_reactions).
+     */
+    private function getState(): void
+    {
+        $this->responseData = [
+            'highlights' => $this->fetchHighlights(),
+            'collapsed'  => $this->fetchCollapsed(),
+            'fold_mode'  => $this->fetchFoldMode(),
+            'reactions'  => $this->fetchReactions(),
+        ];
     }
 
     public function sendJsonResponse(): void

@@ -5,6 +5,7 @@ import {BugnotesHelper} from "../utils/BugnotesHelper";
 import {CollapseHelper} from "../utils/CollapseHelper";
 import {ReactionIconManager} from "../utils/ReactionIconManager";
 import {ImaticEmojiPicker} from "../emojiPicker/ImaticEmojiPicker";
+import {loadBugnoteState} from "../utils/StateLoader";
 
 export class BugnoteEnhancer {
     private settings: NoteSettings = DEFAULT_SETTINGS
@@ -23,9 +24,12 @@ export class BugnoteEnhancer {
         this.imaticEmojiPicker = new ImaticEmojiPicker()
         await this.moveSavedBugnotesButton()
         await this.loadSettings()
-        await this.loadHighlightedBugnotes()
-        await this.loadCollapsedBugnotes()
-        await this.loadFoldMode()
+        // Without a bugnotes table (e.g. the saved-notes page) there is
+        // nothing to enhance and nothing needs the state - skip the request.
+        if (!this.bugnoteHelper.getBugnotesTable()) {
+            return
+        }
+        await this.loadState()
         await this.initializeBugnoteUI()
         this.renderCollapseAllButton()
         this.renderFoldToggleButton()
@@ -38,16 +42,16 @@ export class BugnoteEnhancer {
         this.settings = await getSettings();
     }
 
-    private async loadHighlightedBugnotes(): Promise<void> {
-        this.highlightedBugnotes = await this.bugnoteHelper.getHighlightedBugnotes();
-    }
-
-    private async loadCollapsedBugnotes(): Promise<void> {
-        this.collapsedBugnotes = await this.collapseHelper.getCollapsedBugnotes();
-    }
-
-    private async loadFoldMode(): Promise<void> {
-        this.foldModeEnabled = await this.collapseHelper.getFoldMode();
+    /**
+     * One get_state request on page load feeds highlights, collapsed notes,
+     * fold mode and reactions (it used to be four separate requests).
+     */
+    private async loadState(): Promise<void> {
+        const state = await loadBugnoteState(this.settings);
+        this.highlightedBugnotes = state.highlights;
+        this.collapsedBugnotes = state.collapsed;
+        this.foldModeEnabled = state.fold_mode.enabled;
+        this.reactionIconManager.setReactions(state.reactions);
     }
 
     private async initializeBugnoteUI(): Promise<void> {

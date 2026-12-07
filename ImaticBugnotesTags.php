@@ -17,13 +17,16 @@ class ImaticBugnotesTagsPlugin extends MantisPlugin
     const COLLAPSE_ALL   = 'collapse_all';
     const UNCOLLAPSE_ALL = 'uncollapse_all';
 
+    /** Read-only: highlights, collapsed notes, fold mode and reactions in one response. */
+    const GET_STATE = 'get_state';
+
     const CSRF_FORM_NAME = 'imatic_bugnote_highlights';
 
     public function register(): void
     {
         $this->name = 'Imatic Bugnote Tools';
         $this->description = 'Per-user bugnote interactions: save, collapse, emoji reactions, saved-notes page.';
-        $this->version = '1.0.5';
+        $this->version = '1.0.6';
         $this->requires = [
             'MantisCore' => '2.0.0',
         ];
@@ -181,9 +184,26 @@ class ImaticBugnotesTagsPlugin extends MantisPlugin
         echo '<script id="imaticNoteHighlighting" data-data="' . $t_data . '" src="' . plugin_file('bundle.js') . '&v=' . $this->version . '" defer></script>';
     }
 
+    /**
+     * The bundle only does something on the issue view page (bugnotes table)
+     * and on the plugin's own saved-notes page (which needs the stylesheet).
+     *
+     * It used to be injected on every page with an `id` GET parameter, so on
+     * e.g. view_user_page.php?id=210 the user id was sent as bugId, the
+     * endpoint denied it with 403 several times per page load and fail2ban
+     * banned the client.
+     */
     private function shouldInjectHighlightingAssets(): bool
     {
-        return isset($_GET['id']) || (isset($_GET['page']) && $_GET['page'] === 'ImaticBugnotesTags/savedBugnotes');
+        $t_script = basename($_SERVER['SCRIPT_NAME'] ?? '');
+
+        if ($t_script === 'view.php') {
+            return isset($_GET['id']);
+        }
+
+        return $t_script === 'plugin.php'
+            && isset($_GET['page'])
+            && $_GET['page'] === 'ImaticBugnotesTags/savedBugnotes';
     }
 
 
@@ -203,6 +223,23 @@ class ImaticBugnotesTagsPlugin extends MantisPlugin
             self::GET_FOLD_MODE  => self::GET_FOLD_MODE,
             self::COLLAPSE_ALL   => self::COLLAPSE_ALL,
             self::UNCOLLAPSE_ALL => self::UNCOLLAPSE_ALL,
+            self::GET_STATE      => self::GET_STATE,
+        ];
+    }
+
+    /**
+     * Actions that only read state. They never answer with a 4xx for a normal
+     * situation (stale CSRF token, deleted or inaccessible bug) - they answer
+     * 200 with an empty result instead. See BugnoteHighlightsManager.
+     */
+    public function getReadActions(): array
+    {
+        return [
+            self::GET_HIGHLIGHTS,
+            self::GET_REACTIONS,
+            self::GET_COLLAPSED,
+            self::GET_FOLD_MODE,
+            self::GET_STATE,
         ];
     }
 
